@@ -218,11 +218,75 @@ actor TranscribeEngine {
             throw TranscribeEngineError.modelOpenFailed(-1)
         }
 
-        // Filter silence & brief breath with Silero VAD before running ASR
-        let filteredSamples = filterSpeechWithVad(samples)
-        guard !filteredSamples.isEmpty else {
+        // Filter silence & split into VAD-aligned <=25s chunks so long recordings (e.g. 10 min) never overflow ASR
+        let chunks = extractSpeechChunksWithVad(samples)
+        guard !chunks.isEmpty else {
             return ""
         }
+
+        var parts: [String] = []
+        parts.reserveCapacity(chunks.count)
+        var lastError: Error?
+        var succeededCount = 0
+
+        for chunk in chunks {
+            try Task.checkCancellation()
+            do {
+                let part = try transcribeChunkWithRetry(
+                    chunk[...],
+                    depth: 0,
+                    session: session,
+                    fnRunParamsInit: fnRunParamsInit,
+                    fnRun: fnRun,
+                    fnFullText: fnFullText,
+                    language: language,
+                    fillerLevel: fillerLevel
+                )
+                succeededCount += 1
+                if !part.isEmpty {
+                    parts.append(part)
+                }
+            } catch {
+                lastError = error
+            }
+        }
+
+        if succeededCount == 0, let lastError {
+            throw lastError
+        }
+
+        let raw = joinTranscriptParts(parts).trimmingCharacters(in: .whitespacesAndNewlines)
+        return JapaneseFillerFilter.clean(raw, level: fillerLevel)
+    }
+
+    private static let maxRetryDepth = 4
+    private static let minSplitSamples = 16_000 // 1 second at 16kHz
+
+    private func joinTranscriptParts(_ parts: [String]) -> String {
+        var result = ""
+        for part in parts where !part.isEmpty {
+            if let last = result.last, let first = part.first,
+               last.isASCII && (last.isLetter || last.isNumber),
+               first.isASCII && (first.isLetter || first.isNumber)
+            {
+                result.append(" ")
+            }
+            result.append(part)
+        }
+        return result
+    }
+
+    private func transcribeChunkWithRetry(
+        _ chunk: ArraySlice<Float>,
+        depth: Int,
+        session: OpaquePointer,
+        fnRunParamsInit: FnRunParamsInit,
+        fnRun: FnRun,
+        fnFullText: FnFullText,
+        language: String?,
+        fillerLevel: FillerRemovalLevel
+    ) throws -> String {
+        guard !chunk.isEmpty else { return "" }
 
         var runParams = transcribe_run_params()
         fnRunParamsInit(&runParams)
@@ -232,7 +296,7 @@ actor TranscribeEngine {
         runParams.itn = Int32(fillerLevel == .none ? TRANSCRIBE_ITN_MODE_DEFAULT : 2) // 2 = TRANSCRIBE_ITN_MODE_ON
         runParams.diarize = Int32(TRANSCRIBE_DIARIZE_MODE_OFF)
 
-        let status: transcribe_status = filteredSamples.withUnsafeBufferPointer { buf in
+        let status: transcribe_status = chunk.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return -1 }
             if let lang = language, !lang.isEmpty {
                 return lang.withCString { cLang in
@@ -245,15 +309,48 @@ actor TranscribeEngine {
             }
         }
 
-        guard status == TRANSCRIBE_OK else {
-            throw TranscribeEngineError.transcriptionFailed(status)
+        if status == TRANSCRIBE_OK {
+            guard let cText = fnFullText(session) else { return "" }
+            return String(cString: cText).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        guard let cText = fnFullText(session) else {
+        // INPUT_TOO_SHORT (21): treat as silence
+        if status == 21 {
             return ""
         }
-        let raw = String(cString: cText).trimmingCharacters(in: .whitespacesAndNewlines)
-        return JapaneseFillerFilter.clean(raw, level: fillerLevel)
+
+        // INPUT_TOO_LONG (17), OUTPUT_TRUNCATED (18), OUTPUT_REPETITION (19): split in half and retry
+        let isSplittableError = (status == 17 || status == 18 || status == 19)
+        if isSplittableError {
+            guard chunk.count > Self.minSplitSamples, depth < Self.maxRetryDepth else {
+                // Skip unrecoverable tiny/noisy piece instead of discarding the entire transcript
+                return ""
+            }
+            let mid = chunk.startIndex + chunk.count / 2
+            let left = try transcribeChunkWithRetry(
+                chunk[chunk.startIndex..<mid],
+                depth: depth + 1,
+                session: session,
+                fnRunParamsInit: fnRunParamsInit,
+                fnRun: fnRun,
+                fnFullText: fnFullText,
+                language: language,
+                fillerLevel: fillerLevel
+            )
+            let right = try transcribeChunkWithRetry(
+                chunk[mid..<chunk.endIndex],
+                depth: depth + 1,
+                session: session,
+                fnRunParamsInit: fnRunParamsInit,
+                fnRun: fnRun,
+                fnFullText: fnFullText,
+                language: language,
+                fillerLevel: fillerLevel
+            )
+            return joinTranscriptParts([left, right])
+        }
+
+        throw TranscribeEngineError.transcriptionFailed(status)
     }
 
     func unloadModel() {
@@ -430,7 +527,23 @@ actor TranscribeEngine {
         vadSession = s
     }
 
-    private func filterSpeechWithVad(_ samples: [Float]) -> [Float] {
+    private static let maxChunkSamples = 16_000 * 25 // 25 seconds at 16kHz
+
+    private func sliceIntoBoundedChunks(_ samples: [Float]) -> [[Float]] {
+        guard samples.count > Self.maxChunkSamples else {
+            return samples.isEmpty ? [] : [samples]
+        }
+        var chunks: [[Float]] = []
+        var offset = 0
+        while offset < samples.count {
+            let end = min(samples.count, offset + Self.maxChunkSamples)
+            chunks.append(Array(samples[offset..<end]))
+            offset = end
+        }
+        return chunks
+    }
+
+    private func extractSpeechChunksWithVad(_ samples: [Float]) -> [[Float]] {
         guard let vadSession,
               let fnVadParamsInit,
               let fnVadRun,
@@ -439,7 +552,7 @@ actor TranscribeEngine {
               let fnVadSegmentInit,
               let fnVadGetSegment
         else {
-            return samples
+            return sliceIntoBoundedChunks(samples)
         }
 
         var params = transcribe_vad_params()
@@ -449,19 +562,20 @@ actor TranscribeEngine {
         params.min_speech_ms = 120
         params.min_silence_ms = 200
         params.speech_pad_ms = 250
+        params.max_speech_ms = 24_000
 
         let runStatus: transcribe_status = samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return -1 }
             return fnVadRun(vadSession, base, Int32(buf.count), &params)
         }
         guard runStatus == TRANSCRIBE_OK else {
-            return samples
+            return sliceIntoBoundedChunks(samples)
         }
 
         var result = transcribe_vad_result()
         fnVadResultInit(&result)
         guard fnVadGetResult(vadSession, &result) == TRANSCRIBE_OK else {
-            return samples
+            return sliceIntoBoundedChunks(samples)
         }
 
         let nSegments = Int(result.n_segments)
@@ -469,31 +583,45 @@ actor TranscribeEngine {
             return [] // Pure silence / breath only -> skip ASR
         }
 
-        var ranges: [Range<Int>] = []
-        ranges.reserveCapacity(nSegments)
-        var totalSpeechSamples = 0
+        // Pack VAD speech segments into <=25s chunks aligned to natural silence boundaries
+        var chunks: [[Float]] = []
+        var current: [Float] = []
+        var lastEnd = 0
+
         for i in 0..<nSegments {
             var seg = transcribe_vad_segment()
             fnVadSegmentInit(&seg)
-            if fnVadGetSegment(vadSession, Int32(i), &seg) == TRANSCRIBE_OK {
-                let start = max(0, min(samples.count, Int(seg.start_sample)))
-                let end = max(start, min(samples.count, Int(seg.end_sample)))
-                if end > start {
-                    ranges.append(start..<end)
-                    totalSpeechSamples += (end - start)
+            guard fnVadGetSegment(vadSession, Int32(i), &seg) == TRANSCRIBE_OK else { continue }
+            let clampedStart = max(0, min(samples.count, Int(seg.start_sample)))
+            let start = max(clampedStart, lastEnd) // Prevent padded VAD overlap from duplicating words
+            let end = max(start, min(samples.count, Int(seg.end_sample)))
+            let segLen = end - start
+            guard segLen > 0 else { continue }
+            lastEnd = end
+
+            if segLen > Self.maxChunkSamples {
+                if !current.isEmpty {
+                    chunks.append(current)
+                    current = []
                 }
+                var offset = start
+                while offset < end {
+                    let sliceEnd = min(end, offset + Self.maxChunkSamples)
+                    chunks.append(Array(samples[offset..<sliceEnd]))
+                    offset = sliceEnd
+                }
+            } else {
+                if !current.isEmpty && current.count + segLen > Self.maxChunkSamples {
+                    chunks.append(current)
+                    current = []
+                }
+                current.append(contentsOf: samples[start..<end])
             }
         }
-        guard totalSpeechSamples > 0 else { return [] }
-        if ranges.count == 1 && ranges[0].lowerBound == 0 && ranges[0].upperBound == samples.count {
-            return samples
-        }
 
-        var speech: [Float] = []
-        speech.reserveCapacity(totalSpeechSamples)
-        for range in ranges {
-            speech.append(contentsOf: samples[range])
+        if !current.isEmpty {
+            chunks.append(current)
         }
-        return speech
+        return chunks
     }
 }
