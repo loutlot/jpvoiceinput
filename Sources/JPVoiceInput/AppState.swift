@@ -1,0 +1,332 @@
+import AVFoundation
+import ApplicationServices
+import Foundation
+import Observation
+
+enum VoiceInputPhase: Equatable {
+    case idle
+    case preparing
+    case recording
+    case transcribing
+    /// Post-paste grace window: a trigger press sends Return instead of recording.
+    case readyForEnter
+    case error
+}
+
+enum QuickEnterGrace: Int, CaseIterable, Sendable {
+    case off = 0
+    case oneSecond = 1000
+    case onePointFiveSeconds = 1500
+    case twoSeconds = 2000
+
+    var displayName: String {
+        switch self {
+        case .off: return "オフ"
+        case .oneSecond: return "1.0 秒"
+        case .onePointFiveSeconds: return "1.5 秒"
+        case .twoSeconds: return "2.0 秒"
+        }
+    }
+
+    var duration: Duration {
+        .milliseconds(rawValue)
+    }
+}
+
+@MainActor
+@Observable
+final class AppState {
+    var phase: VoiceInputPhase = .idle
+    var levelHistory: [Float] = Array(repeating: 0, count: 16)
+    var elapsedSeconds: Int = 0
+    var modelUnloadDeadline: Date?
+    var triggerMode: TriggerMode = .threeFingerAndRightOption
+    var fillerLevel: FillerRemovalLevel = .strong
+    var lastError: String?
+    /// Grace window after paste where tapping the trigger or clicking the pill sends Return/Enter.
+    var quickEnterGrace: QuickEnterGrace = .oneSecond
+
+    @ObservationIgnored let modelManager = ModelManager()
+    @ObservationIgnored let engine = TranscribeEngine()
+    @ObservationIgnored let recorder = AudioRecorder()
+    @ObservationIgnored let triggerMonitor = TriggerMonitor()
+
+    @ObservationIgnored private var recordingStartedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var collapseStart: ContinuousClock.Instant?
+    private static let collapseDuration: Duration = .milliseconds(200)
+    @ObservationIgnored private var readyForEnterTask: Task<Void, Never>?
+    @ObservationIgnored private var quickEnterDownAt: ContinuousClock.Instant?
+    @ObservationIgnored private var timerTask: Task<Void, Never>?
+    @ObservationIgnored private var dismissTask: Task<Void, Never>?
+    @ObservationIgnored private var hudController: FloatingHUDController?
+    @ObservationIgnored private var onboardingController: OnboardingWindowController?
+
+    var needsSetup: Bool {
+        let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let axOK = AXIsProcessTrusted()
+        return !(micOK && axOK && modelManager.hasAsrModel)
+    }
+
+    init() {
+        recorder.onLevelUpdate = { [weak self] level in
+            Task { @MainActor in
+                guard let self, self.phase == .recording || self.phase == .preparing else { return }
+                var next = self.levelHistory
+                next.removeFirst()
+                next.append(level)
+                self.levelHistory = next
+            }
+        }
+
+        triggerMonitor.onTriggerDown = { [weak self] in
+            Task { @MainActor in
+                self?.handleTriggerDown()
+            }
+        }
+
+        triggerMonitor.onTriggerUp = { [weak self] in
+            Task { @MainActor in
+                self?.handleTriggerUp()
+            }
+        }
+
+        triggerMonitor.onThreeFingerTap = { [weak self] in
+            Task { @MainActor in
+                self?.handleQuickEnterTap()
+            }
+        }
+    }
+
+    func handleQuickEnterTap() {
+        guard phase == .readyForEnter, let task = readyForEnterTask else { return }
+        task.cancel()
+        readyForEnterTask = nil
+        hudController?.setClickable(false)
+        AutoPaster.postEnter()
+        Task { await self.dismissReadyForEnter() }
+    }
+
+    func attachHUD(_ controller: FloatingHUDController) {
+        self.hudController = controller
+    }
+
+    func attachOnboarding(_ controller: OnboardingWindowController) {
+        self.onboardingController = controller
+    }
+
+    func openOnboarding() {
+        onboardingController?.show()
+    }
+
+    func syncModelPaths() {
+        let asr = modelManager.asrModelPath
+        let vad = modelManager.vadModelPath
+        Task {
+            await engine.updateModelPaths(asrPath: asr, vadPath: vad)
+        }
+    }
+
+    func restartTriggerMonitor() {
+        triggerMonitor.stop()
+        _ = triggerMonitor.start()
+    }
+
+    func startServices() {
+        syncModelPaths()
+        _ = triggerMonitor.start()
+        if needsSetup {
+            openOnboarding()
+        }
+    }
+
+    func requestAccessibility() {
+        let key = "AXTrustedCheckOptionPrompt" as CFString
+        let options = [key: true] as CFDictionary
+        if AXIsProcessTrustedWithOptions(options) {
+            triggerMonitor.stop()
+            _ = triggerMonitor.start()
+        }
+    }
+
+    func setTriggerMode(_ mode: TriggerMode) {
+        triggerMode = mode
+        triggerMonitor.setMode(mode)
+    }
+
+    func setFillerLevel(_ level: FillerRemovalLevel) {
+        fillerLevel = level
+    }
+
+    func setQuickEnterGrace(_ grace: QuickEnterGrace) {
+        quickEnterGrace = grace
+    }
+
+    func handleTriggerDown() {
+        if phase == .readyForEnter {
+            guard let task = readyForEnterTask else { return }
+            task.cancel()
+            readyForEnterTask = nil
+            quickEnterDownAt = .now
+            return
+        }
+        guard phase == .idle || phase == .error else { return }
+        dismissTask?.cancel()
+        lastError = nil
+
+        phase = .preparing
+        hudController?.showNearCursor(followCursor: true)
+
+        // Suspend idle unload while recording and preload model in background
+        Task {
+            await self.engine.beginUse()
+            do {
+                try await self.engine.ensureLoaded()
+            } catch {
+                self.lastError = error.localizedDescription
+            }
+        }
+
+        do {
+            try recorder.start()
+        } catch {
+            Task {
+                await self.engine.endUse()
+                self.modelUnloadDeadline = await self.engine.unloadDeadline
+            }
+            showError(error.localizedDescription)
+            return
+        }
+
+        recordingStartedAt = .now
+        elapsedSeconds = 0
+        levelHistory = Array(repeating: 0, count: 16)
+        startElapsedTimer()
+        phase = .recording
+    }
+
+    func handleTriggerUp() {
+        if let downAt = quickEnterDownAt {
+            quickEnterDownAt = nil
+            // Only send Enter on a crisp tap (< 300ms); a longer hold cancels instead of accidentally submitting
+            if ContinuousClock.now - downAt < .milliseconds(300) {
+                AutoPaster.postEnter()
+            }
+            Task { await self.dismissReadyForEnter() }
+            return
+        }
+        guard phase == .preparing || phase == .recording else { return }
+        stopElapsedTimer()
+        let samples = recorder.stop()
+
+        // Anchor HUD at release position and start clean 200ms collapse
+        hudController?.stopFollowingCursor()
+        collapseStart = .now
+        phase = .transcribing
+
+        // Ignore ultra-short accidental taps (< 0.15s at 16kHz), but still fold cleanly & resume idle timer
+        guard samples.count >= 2_400 else {
+            Task {
+                await self.engine.endUse()
+                self.modelUnloadDeadline = await self.engine.unloadDeadline
+                await self.finishHUD()
+            }
+            return
+        }
+
+        let selectedFillerLevel = fillerLevel
+        Task {
+            defer {
+                Task {
+                    await self.engine.endUse()
+                    self.modelUnloadDeadline = await self.engine.unloadDeadline
+                }
+            }
+            do {
+                let text = try await engine.transcribe(
+                    samples: samples,
+                    language: "ja",
+                    fillerLevel: selectedFillerLevel
+                )
+                AutoPaster.paste(text)
+                await finishHUD(offerQuickEnter: quickEnterGrace != .off && !text.isEmpty)
+            } catch {
+                showError(error.localizedDescription)
+            }
+        }
+    }
+
+    private func finishHUD(offerQuickEnter: Bool = false) async {
+        if let start = collapseStart {
+            let remaining = Self.collapseDuration - (ContinuousClock.now - start)
+            if remaining > .zero {
+                try? await Task.sleep(for: remaining)
+            }
+        }
+        guard phase == .transcribing else { return }
+
+        if offerQuickEnter {
+            // Swap spinner for a Return glyph and give the user 1s to tap the trigger or click the pill.
+            phase = .readyForEnter
+            hudController?.setClickable(true)
+            readyForEnterTask?.cancel()
+            readyForEnterTask = Task {
+                try? await Task.sleep(for: self.quickEnterGrace.duration)
+                guard !Task.isCancelled else { return }
+                self.readyForEnterTask = nil
+                await self.dismissReadyForEnter()
+            }
+            return
+        }
+
+        await hudController?.hide()
+        if phase == .transcribing {
+            phase = .idle
+        }
+    }
+
+    private func dismissReadyForEnter() async {
+        guard phase == .readyForEnter else { return }
+        await hudController?.hide()
+        if phase == .readyForEnter {
+            phase = .idle
+        }
+    }
+
+    private func showError(_ message: String) {
+        lastError = message
+        phase = .error
+        hudController?.stopFollowingCursor()
+        hudController?.showNearCursor(followCursor: false)
+        dismissTask?.cancel()
+        dismissTask = Task {
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            if self.phase == .error {
+                await self.hudController?.hide()
+                if self.phase == .error {
+                    self.phase = .idle
+                }
+            }
+        }
+    }
+
+    private func startElapsedTimer() {
+        timerTask?.cancel()
+        timerTask = Task {
+            while !Task.isCancelled {
+                if let start = self.recordingStartedAt {
+                    let secs = Int((ContinuousClock.now - start).components.seconds)
+                    if secs != self.elapsedSeconds {
+                        self.elapsedSeconds = max(0, secs)
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
+    private func stopElapsedTimer() {
+        timerTask?.cancel()
+        timerTask = nil
+    }
+}
