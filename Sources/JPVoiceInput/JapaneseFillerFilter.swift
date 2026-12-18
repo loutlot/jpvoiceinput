@@ -43,9 +43,11 @@ enum JapaneseFillerFilter {
     private static let strongColloquialFillers = "(?:あの|その|まあ|なんか|なんだ)"
     private static let allStrongFillers = "(?:\(standardFillers)|\(strongColloquialFillers))"
 
-    // Always-on cleanup (runs even at Level 0): removes stray ASCII spaces between Japanese characters
+    // Always-on cleanup (runs even at Level 0): removes stray ASCII spaces around Japanese characters
     private static let alwaysCleanupRules: [CompiledRule] = [
         CompiledRule("(?<=[\\p{Hiragana}\\p{Katakana}\\p{Han}、。])[ \\t]+(?=[\\p{Hiragana}\\p{Katakana}\\p{Han}、。])", ""),
+        CompiledRule("(?<=[\\p{Hiragana}\\p{Katakana}\\p{Han}])[ \\t]+(?=[A-Za-z0-9])", ""),
+        CompiledRule("(?<=[A-Za-z0-9])[ \\t]+(?=[\\p{Hiragana}\\p{Katakana}\\p{Han}])", ""),
         CompiledRule("(?<=[、。])[ \\t]+", ""),
         CompiledRule("[ \\t]{2,}", " ")
     ]

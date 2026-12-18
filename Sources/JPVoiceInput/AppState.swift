@@ -18,6 +18,8 @@ enum QuickEnterGrace: Int, CaseIterable, Sendable {
     case oneSecond = 1000
     case onePointFiveSeconds = 1500
     case twoSeconds = 2000
+    case threeSeconds = 3000
+    case fiveSeconds = 5000
 
     var displayName: String {
         switch self {
@@ -25,6 +27,8 @@ enum QuickEnterGrace: Int, CaseIterable, Sendable {
         case .oneSecond: return "1.0 秒"
         case .onePointFiveSeconds: return "1.5 秒"
         case .twoSeconds: return "2.0 秒"
+        case .threeSeconds: return "3.0 秒"
+        case .fiveSeconds: return "5.0 秒"
         }
     }
 
