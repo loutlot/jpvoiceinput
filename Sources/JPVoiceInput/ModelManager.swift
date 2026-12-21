@@ -20,6 +20,7 @@ final class ModelManager {
     var downloadError: String?
 
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
+    @ObservationIgnored private var downloadGeneration: Int = 0
 
     var hasAsrModel: Bool {
         guard let path = asrModelPath else { return false }
@@ -81,6 +82,8 @@ final class ModelManager {
 
     func startDownload() {
         guard !isDownloading else { return }
+        downloadGeneration += 1
+        let gen = downloadGeneration
         isDownloading = true
         downloadProgress = 0
         downloadError = nil
@@ -93,19 +96,54 @@ final class ModelManager {
                 )
 
                 let asrDest = Self.appSupportModelsDir.appendingPathComponent(Self.asrFileName)
-                if !FileManager.default.fileExists(atPath: asrDest.path) {
-                    try await downloadFile(from: Self.defaultAsrDownloadURL, to: asrDest, weightStart: 0.0, weightSpan: 0.95)
+                if !Self.isNonEmptyFile(at: asrDest) {
+                    try await downloadFile(
+                        from: Self.defaultAsrDownloadURL,
+                        to: asrDest,
+                        generation: gen,
+                        weightStart: 0.0,
+                        weightSpan: 0.95
+                    )
+                } else if downloadGeneration == gen {
+                    downloadProgress = 0.95
                 }
+
+                try Task.checkCancellation()
 
                 let vadDest = Self.appSupportModelsDir.appendingPathComponent(Self.vadFileName)
-                if !FileManager.default.fileExists(atPath: vadDest.path) {
-                    try? await downloadFile(from: Self.defaultVadDownloadURL, to: vadDest, weightStart: 0.95, weightSpan: 0.05)
+                if !Self.isNonEmptyFile(at: vadDest) {
+                    do {
+                        try await downloadFile(
+                            from: Self.defaultVadDownloadURL,
+                            to: vadDest,
+                            generation: gen,
+                            weightStart: 0.95,
+                            weightSpan: 0.05
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let urlError as URLError where urlError.code == .cancelled {
+                        throw urlError
+                    } catch {
+                        // VAD is optional; ignore non-cancellation errors
+                    }
                 }
 
+                try Task.checkCancellation()
+                guard downloadGeneration == gen else { return }
                 downloadProgress = 1.0
                 isDownloading = false
                 refreshPaths()
+            } catch is CancellationError {
+                guard downloadGeneration == gen else { return }
+                isDownloading = false
+                downloadProgress = 0
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                guard downloadGeneration == gen else { return }
+                isDownloading = false
+                downloadProgress = 0
             } catch {
+                guard downloadGeneration == gen else { return }
                 isDownloading = false
                 downloadError = error.localizedDescription
             }
@@ -113,37 +151,101 @@ final class ModelManager {
     }
 
     func cancelDownload() {
+        downloadGeneration += 1
         downloadTask?.cancel()
         downloadTask = nil
         isDownloading = false
+        downloadProgress = 0
     }
 
-    private func downloadFile(from url: URL, to destination: URL, weightStart: Double, weightSpan: Double) async throws {
-        let delegate = DownloadProgressDelegate { [weak self] fraction in
-            Task { @MainActor in
-                self?.downloadProgress = weightStart + weightSpan * fraction
+    private static func isNonEmptyFile(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber
+        else { return false }
+        return size.int64Value > 0
+    }
+
+    private func downloadFile(
+        from url: URL,
+        to destination: URL,
+        generation: Int,
+        weightStart: Double,
+        weightSpan: Double
+    ) async throws {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 60 * 60
+
+        let delegate = FileDownloadDelegate(
+            destination: destination,
+            onProgress: { [weak self] fraction in
+                Task { @MainActor in
+                    guard let self, self.downloadGeneration == generation else { return }
+                    self.downloadProgress = weightStart + weightSpan * fraction
+                }
             }
-        }
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        )
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
+        let task = session.downloadTask(with: url)
 
-        let (tempURL, response) = try await session.download(from: url)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw NSError(domain: "ModelManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "ダウンロードに失敗しました (\(url.lastPathComponent))"])
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                delegate.setContinuation(continuation)
+                if Task.isCancelled {
+                    task.cancel()
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            task.cancel()
         }
-
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-        try FileManager.default.moveItem(at: tempURL, to: destination)
     }
 }
 
-private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+private final class FileDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
     private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var pendingResult: Result<Void, Error>?
+    private var finished = false
 
-    init(onProgress: @escaping @Sendable (Double) -> Void) {
+    init(destination: URL, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.destination = destination
         self.onProgress = onProgress
+    }
+
+    func setContinuation(_ continuation: CheckedContinuation<Void, Error>) {
+        lock.lock()
+        if let pending = pendingResult {
+            pendingResult = nil
+            finished = true
+            lock.unlock()
+            continuation.resume(with: pending)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    private func resume(with result: Result<Void, Error>) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        if let cont = continuation {
+            continuation = nil
+            lock.unlock()
+            cont.resume(with: result)
+        } else {
+            pendingResult = result
+            lock.unlock()
+        }
     }
 
     func urlSession(
@@ -154,8 +256,48 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         totalBytesExpectedToWrite: Int64
     ) {
         guard totalBytesExpectedToWrite > 0 else { return }
-        onProgress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        let fraction = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        onProgress(fraction)
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let err = NSError(
+                domain: "ModelManager",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "ダウンロードに失敗しました (HTTP \(http.statusCode))"]
+            )
+            resume(with: .failure(err))
+            return
+        }
+
+        do {
+            let fm = FileManager.default
+            let tmpDest = destination.appendingPathExtension("part")
+            if fm.fileExists(atPath: tmpDest.path) {
+                try fm.removeItem(at: tmpDest)
+            }
+            try fm.moveItem(at: location, to: tmpDest)
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.moveItem(at: tmpDest, to: destination)
+            onProgress(1.0)
+            resume(with: .success(()))
+        } catch {
+            resume(with: .failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            resume(with: .failure(error))
+        } else {
+            resume(with: .success(()))
+        }
+    }
 }

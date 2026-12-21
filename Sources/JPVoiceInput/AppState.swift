@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import ApplicationServices
 import Foundation
@@ -62,6 +63,8 @@ final class AppState {
     @ObservationIgnored private var quickEnterDownAt: ContinuousClock.Instant?
     @ObservationIgnored private var timerTask: Task<Void, Never>?
     @ObservationIgnored private var dismissTask: Task<Void, Never>?
+    @ObservationIgnored private var watchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var hudController: FloatingHUDController?
     @ObservationIgnored private var onboardingController: OnboardingWindowController?
 
@@ -91,6 +94,12 @@ final class AppState {
         triggerMonitor.onTriggerUp = { [weak self] in
             Task { @MainActor in
                 self?.handleTriggerUp()
+            }
+        }
+
+        triggerMonitor.onTriggerCancel = { [weak self] in
+            Task { @MainActor in
+                self?.handleTriggerCancel()
             }
         }
 
@@ -131,15 +140,82 @@ final class AppState {
     }
 
     func restartTriggerMonitor() {
-        triggerMonitor.stop()
-        _ = triggerMonitor.start()
+        handleTriggerCancel()
+        _ = triggerMonitor.restartEventTap()
     }
 
     func startServices() {
         syncModelPaths()
         _ = triggerMonitor.start()
+        startWatchdog()
+        observeSystemWake()
         if needsSetup {
             openOnboarding()
+        }
+    }
+
+    private func observeSystemWake() {
+        if let existing = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(existing)
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.handleTriggerCancel()
+                if AXIsProcessTrusted() {
+                    _ = self.triggerMonitor.restartEventTap()
+                }
+            }
+        }
+    }
+
+    private func startWatchdog() {
+        watchdogTask?.cancel()
+        watchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self else { break }
+                if AXIsProcessTrusted() && !self.triggerMonitor.isEventTapActive {
+                    self.handleTriggerCancel()
+                    _ = self.triggerMonitor.restartEventTap()
+                } else {
+                    self.triggerMonitor.reconcilePhysicalModifiers()
+                }
+            }
+        }
+    }
+
+    /// Cleanly aborts any in-flight trigger/recording/quick-enter state without pasting or sending Enter.
+    func handleTriggerCancel() {
+        quickEnterDownAt = nil
+        readyForEnterTask?.cancel()
+        readyForEnterTask = nil
+        dismissTask?.cancel()
+        dismissTask = nil
+
+        switch phase {
+        case .preparing, .recording:
+            stopElapsedTimer()
+            _ = recorder.stop()
+            hudController?.stopFollowingCursor()
+            phase = .idle
+            Task {
+                await self.engine.endUse()
+                self.modelUnloadDeadline = await self.engine.unloadDeadline
+                await self.hudController?.hide()
+            }
+        case .readyForEnter:
+            hudController?.setClickable(false)
+            phase = .idle
+            Task {
+                await self.hudController?.hide()
+            }
+        case .idle, .transcribing, .error:
+            break
         }
     }
 

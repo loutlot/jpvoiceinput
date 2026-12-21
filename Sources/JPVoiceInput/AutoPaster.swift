@@ -23,7 +23,7 @@ enum AutoPaster {
 
         // Restore previous clipboard contents after target app processes Cmd+V
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            try? await Task.sleep(nanoseconds: 380_000_000)
             guard pasteboard.changeCount == changeCountAfterSet else { return }
             restore(savedItems, to: pasteboard)
         }
@@ -73,7 +73,7 @@ enum AutoPaster {
 
     private static func postCommandV() {
         let vKeyCode: CGKeyCode = 9 // 'v' on ANSI/JIS
-        guard let source = CGEventSource(stateID: .combinedSessionState),
+        guard let source = CGEventSource(stateID: .privateState),
               let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false)
         else { return }

@@ -30,12 +30,15 @@ final class TriggerMonitor: @unchecked Sendable {
 
     private let lock = NSLock()
     private var currentFingerCount: Int32 = 0
+    private var fingerCountUpdatedAt: ContinuousClock.Instant?
     private var threeFingerTouchStart: ContinuousClock.Instant?
     private var activeSource: ActiveSource?
+    private var swallowedLeftMouseDown = false
     private var mode: TriggerMode = .threeFingerAndRightOption
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var mtInitialized = false
     private var mtHandle: UnsafeMutableRawPointer?
     private var mtDevices: [MTDeviceRef] = []
     private var fnMTDeviceStop: FnMTDeviceStop?
@@ -48,7 +51,13 @@ final class TriggerMonitor: @unchecked Sendable {
 
     var onTriggerDown: (@Sendable () -> Void)?
     var onTriggerUp: (@Sendable () -> Void)?
+    var onTriggerCancel: (@Sendable () -> Void)?
     var onThreeFingerTap: (@Sendable () -> Void)?
+
+    var isEventTapActive: Bool {
+        guard let tap = eventTap else { return false }
+        return CGEvent.tapIsEnabled(tap: tap)
+    }
 
     func setMode(_ newMode: TriggerMode) {
         lock.lock()
@@ -59,11 +68,62 @@ final class TriggerMonitor: @unchecked Sendable {
     @discardableResult
     func start() -> Bool {
         TriggerMonitor.sharedForCallbacks = self
-        startMultitouchIfAvailable()
+        if !mtInitialized {
+            startMultitouchIfAvailable()
+        }
         return startEventTap()
     }
 
-    func stop() {
+    /// Re-creates only the CGEventTap (without tearing down MultitouchSupport).
+    @discardableResult
+    func restartEventTap() -> Bool {
+        stopEventTapOnly()
+        resetActiveState()
+        return startEventTap()
+    }
+
+    func resetActiveState() {
+        lock.lock()
+        activeSource = nil
+        swallowedLeftMouseDown = false
+        currentFingerCount = 0
+        fingerCountUpdatedAt = nil
+        threeFingerTouchStart = nil
+        lock.unlock()
+    }
+
+    /// Verifies physical modifier state so a dropped flagsChanged (e.g. during Secure Input)
+    /// cannot leave activeSource stuck forever.
+    func reconcilePhysicalModifiers() {
+        lock.lock()
+        let active = activeSource
+        lock.unlock()
+
+        guard active == .rightOption || active == .fnKey else { return }
+        let flags = CGEventSource.flagsState(.combinedSessionState)
+        let stillHeld: Bool
+        switch active {
+        case .rightOption:
+            stillHeld = flags.contains(.maskAlternate)
+        case .fnKey:
+            stillHeld = flags.contains(.maskSecondaryFn)
+        default:
+            stillHeld = true
+        }
+        if !stillHeld {
+            lock.lock()
+            let wasActive = (activeSource == active)
+            if wasActive {
+                activeSource = nil
+            }
+            lock.unlock()
+            if wasActive {
+                onTriggerCancel?()
+            }
+        }
+    }
+
+    private func stopEventTapOnly() {
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
@@ -72,26 +132,15 @@ final class TriggerMonitor: @unchecked Sendable {
         }
         runLoopSource = nil
         eventTap = nil
+    }
 
-        if let fnStop = fnMTDeviceStop {
-            for dev in mtDevices {
-                fnStop(dev)
-            }
-        }
-        mtDevices.removeAll()
-        if let handle = mtHandle {
-            dlclose(handle)
-            mtHandle = nil
-        }
-        fnMTDeviceStop = nil
-        lock.lock()
-        activeSource = nil
-        currentFingerCount = 0
-        threeFingerTouchStart = nil
-        lock.unlock()
+    func stop() {
+        stopEventTapOnly()
+        resetActiveState()
     }
 
     private func startMultitouchIfAvailable() {
+        mtInitialized = true
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
         guard let handle = dlopen(path, RTLD_NOW) else { return }
         mtHandle = handle
@@ -154,21 +203,41 @@ final class TriggerMonitor: @unchecked Sendable {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
+            lock.lock()
+            let wasActive = (activeSource != nil)
+            activeSource = nil
+            swallowedLeftMouseDown = false
+            lock.unlock()
+            if wasActive {
+                onTriggerCancel?()
+            }
             return Unmanaged.passUnretained(event)
         }
 
         lock.lock()
         let currentMode = mode
-        let fingers = currentFingerCount
+        let fingersFresh = fingerCountUpdatedAt.map { ContinuousClock.now - $0 < .seconds(2) } ?? false
+        let fingers = fingersFresh ? currentFingerCount : 0
         let currentActive = activeSource
         lock.unlock()
 
         switch type {
         case .leftMouseDown:
+            // If a previous 3-finger leftMouseUp was missed, clear stale state before handling a new click
+            // so we never swallow a normal 1-finger leftMouseUp.
+            if currentActive == .threeFingerClick {
+                lock.lock()
+                activeSource = nil
+                swallowedLeftMouseDown = false
+                lock.unlock()
+                onTriggerCancel?()
+            }
+
             let allow3Finger = (currentMode == .threeFingerAndRightOption || currentMode == .threeFingerOnly)
-            if allow3Finger && fingers == 3 && currentActive == nil {
+            if allow3Finger && fingers == 3 && (currentActive == nil || currentActive == .threeFingerClick) {
                 lock.lock()
                 activeSource = .threeFingerClick
+                swallowedLeftMouseDown = true
                 threeFingerTouchStart = nil
                 lock.unlock()
                 onTriggerDown?()
@@ -178,25 +247,27 @@ final class TriggerMonitor: @unchecked Sendable {
         case .leftMouseUp:
             if currentActive == .threeFingerClick {
                 lock.lock()
+                let shouldSwallow = swallowedLeftMouseDown
                 activeSource = nil
+                swallowedLeftMouseDown = false
                 lock.unlock()
                 onTriggerUp?()
-                return nil
+                return shouldSwallow ? nil : Unmanaged.passUnretained(event)
             }
 
         case .flagsChanged:
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
             let flags = event.flags
 
-            // Always honor release of activeSource regardless of current mode
-            if currentActive == .rightOption && keyCode == 61 && !flags.contains(.maskAlternate) {
+            // Always honor release of activeSource regardless of keyCode or current mode
+            if currentActive == .rightOption && !flags.contains(.maskAlternate) {
                 lock.lock()
                 activeSource = nil
                 lock.unlock()
                 onTriggerUp?()
                 return Unmanaged.passUnretained(event)
             }
-            if currentActive == .fnKey && keyCode == 63 && !flags.contains(.maskSecondaryFn) {
+            if currentActive == .fnKey && !flags.contains(.maskSecondaryFn) {
                 lock.lock()
                 activeSource = nil
                 lock.unlock()
@@ -233,6 +304,7 @@ final class TriggerMonitor: @unchecked Sendable {
         lock.lock()
         let prev = currentFingerCount
         currentFingerCount = count
+        fingerCountUpdatedAt = .now
         let allow3Finger = (mode == .threeFingerAndRightOption || mode == .threeFingerOnly)
         if allow3Finger && activeSource == nil {
             if count == 3 && prev < 3 {
