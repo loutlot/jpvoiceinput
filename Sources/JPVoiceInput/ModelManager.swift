@@ -24,7 +24,7 @@ final class ModelManager {
 
     var hasAsrModel: Bool {
         guard let path = asrModelPath else { return false }
-        return FileManager.default.fileExists(atPath: path)
+        return Self.isNonEmptyFile(at: URL(fileURLWithPath: path))
     }
 
     static var appSupportModelsDir: URL {
@@ -37,33 +37,15 @@ final class ModelManager {
     }
 
     func refreshPaths() {
-        let fm = FileManager.default
-        let appSupportAsr = Self.appSupportModelsDir.appendingPathComponent(Self.asrFileName).path
-        let appSupportVad = Self.appSupportModelsDir.appendingPathComponent(Self.vadFileName).path
-        let legacyAsr = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent(".t3/userdata/speech/models/\(Self.asrFileName)").path
-        let legacyVad = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent(".t3/userdata/speech/models/\(Self.vadFileName)").path
-
-        if let custom = UserDefaults.standard.string(forKey: Self.customAsrPathKey),
-           fm.fileExists(atPath: custom)
-        {
-            asrModelPath = custom
-        } else if fm.fileExists(atPath: appSupportAsr) {
-            asrModelPath = appSupportAsr
-        } else if fm.fileExists(atPath: legacyAsr) {
-            asrModelPath = legacyAsr
-        } else {
-            asrModelPath = nil
+        let legacy = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".t3/userdata/speech/models", isDirectory: true)
+        func resolve(_ name: String, custom: String? = nil) -> String? {
+            let candidates: [String?] = [custom, Self.appSupportModelsDir.appendingPathComponent(name).path,
+                              legacy.appendingPathComponent(name).path]
+            return candidates.compactMap { $0 }.first { Self.isNonEmptyFile(at: URL(fileURLWithPath: $0)) }
         }
-
-        if fm.fileExists(atPath: appSupportVad) {
-            vadModelPath = appSupportVad
-        } else if fm.fileExists(atPath: legacyVad) {
-            vadModelPath = legacyVad
-        } else {
-            vadModelPath = nil
-        }
+        asrModelPath = resolve(Self.asrFileName, custom: UserDefaults.standard.string(forKey: Self.customAsrPathKey))
+        vadModelPath = resolve(Self.vadFileName)
     }
 
     func chooseLocalModel() {
@@ -89,7 +71,14 @@ final class ModelManager {
         downloadError = nil
 
         downloadTask = Task {
+            defer {
+                if downloadGeneration == gen {
+                    downloadTask = nil
+                    isDownloading = false
+                }
+            }
             do {
+                try Task.checkCancellation()
                 try FileManager.default.createDirectory(
                     at: Self.appSupportModelsDir,
                     withIntermediateDirectories: true
@@ -132,20 +121,14 @@ final class ModelManager {
                 try Task.checkCancellation()
                 guard downloadGeneration == gen else { return }
                 downloadProgress = 1.0
-                isDownloading = false
                 refreshPaths()
-            } catch is CancellationError {
-                guard downloadGeneration == gen else { return }
-                isDownloading = false
-                downloadProgress = 0
-            } catch let urlError as URLError where urlError.code == .cancelled {
-                guard downloadGeneration == gen else { return }
-                isDownloading = false
-                downloadProgress = 0
             } catch {
                 guard downloadGeneration == gen else { return }
-                isDownloading = false
-                downloadError = error.localizedDescription
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    downloadProgress = 0
+                } else {
+                    downloadError = error.localizedDescription
+                }
             }
         }
     }
@@ -159,7 +142,8 @@ final class ModelManager {
     }
 
     private static func isNonEmptyFile(at url: URL) -> Bool {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
               let size = attrs[.size] as? NSNumber
         else { return false }
         return size.int64Value > 0
@@ -177,75 +161,43 @@ final class ModelManager {
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 60 * 60
 
-        let delegate = FileDownloadDelegate(
-            destination: destination,
-            onProgress: { [weak self] fraction in
-                Task { @MainActor in
-                    guard let self, self.downloadGeneration == generation else { return }
-                    self.downloadProgress = weightStart + weightSpan * fraction
-                }
+        let delegate = FileDownloadDelegate { [weak self] fraction in
+            Task { @MainActor in
+                guard let self, self.isDownloading, self.downloadGeneration == generation else { return }
+                self.downloadProgress = max(self.downloadProgress, weightStart + weightSpan * fraction)
             }
-        )
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        }
+        let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
-        let task = session.downloadTask(with: url)
+        let (file, response) = try await session.download(from: url, delegate: delegate)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: file) }
+        try Task.checkCancellation()
+        guard downloadGeneration == generation else { throw CancellationError() }
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard http.statusCode == 200 else {
+            throw NSError(domain: "ModelManager", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "ダウンロードに失敗しました (HTTP \(http.statusCode))"
+            ])
+        }
+        guard Self.isNonEmptyFile(at: file) else { throw URLError(.zeroByteResource) }
 
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                delegate.setContinuation(continuation)
-                if Task.isCancelled {
-                    task.cancel()
-                } else {
-                    task.resume()
-                }
-            }
-        } onCancel: {
-            task.cancel()
+        // Commit on the main actor after checking generation, without a shared .part file.
+        if fm.fileExists(atPath: destination.path) {
+            guard (try fm.attributesOfItem(atPath: destination.path))[.type] as? FileAttributeType == .typeRegular
+            else { throw CocoaError(.fileWriteFileExists) }
+            _ = try fm.replaceItemAt(destination, withItemAt: file)
+        } else {
+            try fm.moveItem(at: file, to: destination)
         }
     }
 }
 
-private final class FileDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let destination: URL
+private final class FileDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private let onProgress: @Sendable (Double) -> Void
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Void, Error>?
-    private var pendingResult: Result<Void, Error>?
-    private var finished = false
 
-    init(destination: URL, onProgress: @escaping @Sendable (Double) -> Void) {
-        self.destination = destination
+    init(onProgress: @escaping @Sendable (Double) -> Void) {
         self.onProgress = onProgress
-    }
-
-    func setContinuation(_ continuation: CheckedContinuation<Void, Error>) {
-        lock.lock()
-        if let pending = pendingResult {
-            pendingResult = nil
-            finished = true
-            lock.unlock()
-            continuation.resume(with: pending)
-            return
-        }
-        self.continuation = continuation
-        lock.unlock()
-    }
-
-    private func resume(with result: Result<Void, Error>) {
-        lock.lock()
-        guard !finished else {
-            lock.unlock()
-            return
-        }
-        finished = true
-        if let cont = continuation {
-            continuation = nil
-            lock.unlock()
-            cont.resume(with: result)
-        } else {
-            pendingResult = result
-            lock.unlock()
-        }
     }
 
     func urlSession(
@@ -260,44 +212,7 @@ private final class FileDownloadDelegate: NSObject, URLSessionDownloadDelegate, 
         onProgress(fraction)
     }
 
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
-    ) {
-        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let err = NSError(
-                domain: "ModelManager",
-                code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "ダウンロードに失敗しました (HTTP \(http.statusCode))"]
-            )
-            resume(with: .failure(err))
-            return
-        }
-
-        do {
-            let fm = FileManager.default
-            let tmpDest = destination.appendingPathExtension("part")
-            if fm.fileExists(atPath: tmpDest.path) {
-                try fm.removeItem(at: tmpDest)
-            }
-            try fm.moveItem(at: location, to: tmpDest)
-            if fm.fileExists(atPath: destination.path) {
-                try fm.removeItem(at: destination)
-            }
-            try fm.moveItem(at: tmpDest, to: destination)
-            onProgress(1.0)
-            resume(with: .success(()))
-        } catch {
-            resume(with: .failure(error))
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
-            resume(with: .failure(error))
-        } else {
-            resume(with: .success(()))
-        }
-    }
+    // The async download API returns the temporary URL directly to the caller.
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {}
 }

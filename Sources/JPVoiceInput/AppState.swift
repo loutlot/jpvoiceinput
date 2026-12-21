@@ -9,7 +9,7 @@ enum VoiceInputPhase: Equatable {
     case preparing
     case recording
     case transcribing
-    /// Post-paste grace window: a trigger press sends Return instead of recording.
+    /// Post-paste grace window: tap to submit, hold to record again.
     case readyForEnter
     case error
 }
@@ -41,7 +41,7 @@ enum QuickEnterGrace: Int, CaseIterable, Sendable {
 @MainActor
 @Observable
 final class AppState {
-    var phase: VoiceInputPhase = .idle
+    private(set) var phase: VoiceInputPhase = .idle
     var levelHistory: [Float] = Array(repeating: 0, count: 16)
     var elapsedSeconds: Int = 0
     var modelUnloadDeadline: Date?
@@ -59,8 +59,16 @@ final class AppState {
     @ObservationIgnored private var recordingStartedAt: ContinuousClock.Instant?
     @ObservationIgnored private var collapseStart: ContinuousClock.Instant?
     private static let collapseDuration: Duration = .milliseconds(200)
-    @ObservationIgnored private var readyForEnterTask: Task<Void, Never>?
-    @ObservationIgnored private var quickEnterDownAt: ContinuousClock.Instant?
+    private static let quickEnterHoldThreshold: Duration = .milliseconds(230)
+    // The grace timer and hold timer are mutually exclusive.
+    @ObservationIgnored private var quickEnterTask: Task<Void, Never>?
+    private var quickEnterDownAt: ContinuousClock.Instant?
+
+    var canClickReturn: Bool {
+        phase == .readyForEnter && quickEnterDownAt == nil
+    }
+
+    @ObservationIgnored private var hudSessionToken: Int = 0
     @ObservationIgnored private var timerTask: Task<Void, Never>?
     @ObservationIgnored private var dismissTask: Task<Void, Never>?
     @ObservationIgnored private var watchdogTask: Task<Void, Never>?
@@ -111,12 +119,8 @@ final class AppState {
     }
 
     func handleQuickEnterTap() {
-        guard phase == .readyForEnter, let task = readyForEnterTask else { return }
-        task.cancel()
-        readyForEnterTask = nil
-        hudController?.setClickable(false)
-        AutoPaster.postEnter()
-        Task { await self.dismissReadyForEnter() }
+        guard canClickReturn else { return }
+        dismissReadyForEnter(sendEnter: true)
     }
 
     func attachHUD(_ controller: FloatingHUDController) {
@@ -180,8 +184,7 @@ final class AppState {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, let self else { break }
                 if AXIsProcessTrusted() && !self.triggerMonitor.isEventTapActive {
-                    self.handleTriggerCancel()
-                    _ = self.triggerMonitor.restartEventTap()
+                    self.restartTriggerMonitor()
                 } else {
                     self.triggerMonitor.reconcilePhysicalModifiers()
                 }
@@ -191,40 +194,34 @@ final class AppState {
 
     /// Cleanly aborts any in-flight trigger/recording/quick-enter state without pasting or sending Enter.
     func handleTriggerCancel() {
-        quickEnterDownAt = nil
-        readyForEnterTask?.cancel()
-        readyForEnterTask = nil
-        dismissTask?.cancel()
-        dismissTask = nil
-
         switch phase {
         case .preparing, .recording:
             stopElapsedTimer()
             _ = recorder.stop()
-            hudController?.stopFollowingCursor()
-            phase = .idle
-            Task {
-                await self.engine.endUse()
-                self.modelUnloadDeadline = await self.engine.unloadDeadline
-                await self.hudController?.hide()
-            }
+            returnToIdle()
+            Task { await endEngineUse() }
         case .readyForEnter:
-            hudController?.setClickable(false)
-            phase = .idle
-            Task {
-                await self.hudController?.hide()
-            }
+            dismissReadyForEnter()
         case .idle, .transcribing, .error:
             break
         }
+    }
+
+    private func endEngineUse() async {
+        await engine.endUse()
+        modelUnloadDeadline = await engine.unloadDeadline
+    }
+
+    private func returnToIdle() {
+        phase = .idle
+        hudController?.hide()
     }
 
     func requestAccessibility() {
         let key = "AXTrustedCheckOptionPrompt" as CFString
         let options = [key: true] as CFDictionary
         if AXIsProcessTrustedWithOptions(options) {
-            triggerMonitor.stop()
-            _ = triggerMonitor.start()
+            restartTriggerMonitor()
         }
     }
 
@@ -239,22 +236,42 @@ final class AppState {
 
     func setQuickEnterGrace(_ grace: QuickEnterGrace) {
         quickEnterGrace = grace
+        if grace == .off { dismissReadyForEnter() }
     }
 
     func handleTriggerDown() {
         if phase == .readyForEnter {
-            guard let task = readyForEnterTask else { return }
-            task.cancel()
-            readyForEnterTask = nil
-            quickEnterDownAt = .now
+            guard canClickReturn else { return }
+            let downAt = ContinuousClock.now
+            quickEnterDownAt = downAt
+            hudController?.setClickable(false)
+            quickEnterTask?.cancel()
+            quickEnterTask = Task { [weak self] in
+                try? await Task.sleep(until: downAt + Self.quickEnterHoldThreshold, clock: .continuous)
+                guard !Task.isCancelled, let self, self.phase == .readyForEnter,
+                      self.quickEnterDownAt == downAt else { return }
+                self.quickEnterTask = nil
+                self.quickEnterDownAt = nil
+                self.beginRecording(keepVisibleHUD: true)
+            }
             return
         }
         guard phase == .idle || phase == .error else { return }
+        beginRecording(keepVisibleHUD: false)
+    }
+
+    private func beginRecording(keepVisibleHUD: Bool) {
+        hudSessionToken += 1
+        let token = hudSessionToken
         dismissTask?.cancel()
         lastError = nil
 
         phase = .preparing
-        hudController?.showNearCursor(followCursor: true)
+        if keepVisibleHUD {
+            hudController?.resumeFollowingCursor()
+        } else {
+            hudController?.showNearCursor(followCursor: true)
+        }
 
         // Suspend idle unload while recording and preload model in background
         Task {
@@ -262,6 +279,7 @@ final class AppState {
             do {
                 try await self.engine.ensureLoaded()
             } catch {
+                guard self.hudSessionToken == token, self.phase == .recording else { return }
                 self.lastError = error.localizedDescription
             }
         }
@@ -270,8 +288,7 @@ final class AppState {
             try recorder.start()
         } catch {
             Task {
-                await self.engine.endUse()
-                self.modelUnloadDeadline = await self.engine.unloadDeadline
+                await self.endEngineUse()
             }
             showError(error.localizedDescription)
             return
@@ -286,12 +303,8 @@ final class AppState {
 
     func handleTriggerUp() {
         if let downAt = quickEnterDownAt {
-            quickEnterDownAt = nil
-            // Only send Enter on a crisp tap (< 300ms); a longer hold cancels instead of accidentally submitting
-            if ContinuousClock.now - downAt < .milliseconds(300) {
-                AutoPaster.postEnter()
-            }
-            Task { await self.dismissReadyForEnter() }
+            // A delayed timer must never turn a long press into a submission.
+            dismissReadyForEnter(sendEnter: ContinuousClock.now - downAt < Self.quickEnterHoldThreshold)
             return
         }
         guard phase == .preparing || phase == .recording else { return }
@@ -306,8 +319,7 @@ final class AppState {
         // Ignore ultra-short accidental taps (< 0.15s at 16kHz), but still fold cleanly & resume idle timer
         guard samples.count >= 2_400 else {
             Task {
-                await self.engine.endUse()
-                self.modelUnloadDeadline = await self.engine.unloadDeadline
+                await self.endEngineUse()
                 await self.finishHUD()
             }
             return
@@ -317,8 +329,7 @@ final class AppState {
         Task {
             defer {
                 Task {
-                    await self.engine.endUse()
-                    self.modelUnloadDeadline = await self.engine.unloadDeadline
+                    await self.endEngineUse()
                 }
             }
             do {
@@ -327,8 +338,8 @@ final class AppState {
                     language: "ja",
                     fillerLevel: selectedFillerLevel
                 )
-                AutoPaster.paste(text)
-                await finishHUD(offerQuickEnter: quickEnterGrace != .off && !text.isEmpty)
+                let pasted = AutoPaster.paste(text)
+                await finishHUD(offerQuickEnter: pasted)
             } catch {
                 showError(error.localizedDescription)
             }
@@ -344,32 +355,28 @@ final class AppState {
         }
         guard phase == .transcribing else { return }
 
-        if offerQuickEnter {
-            // Swap spinner for a Return glyph and give the user 1s to tap the trigger or click the pill.
-            phase = .readyForEnter
-            hudController?.setClickable(true)
-            readyForEnterTask?.cancel()
-            readyForEnterTask = Task {
-                try? await Task.sleep(for: self.quickEnterGrace.duration)
-                guard !Task.isCancelled else { return }
-                self.readyForEnterTask = nil
-                await self.dismissReadyForEnter()
-            }
+        guard offerQuickEnter, quickEnterGrace != .off else {
+            returnToIdle()
             return
         }
 
-        await hudController?.hide()
-        if phase == .transcribing {
-            phase = .idle
+        phase = .readyForEnter
+        hudController?.setClickable(true)
+        let deadline = ContinuousClock.now + quickEnterGrace.duration
+        quickEnterTask = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            self?.dismissReadyForEnter()
         }
     }
 
-    private func dismissReadyForEnter() async {
+    private func dismissReadyForEnter(sendEnter: Bool = false) {
         guard phase == .readyForEnter else { return }
-        await hudController?.hide()
-        if phase == .readyForEnter {
-            phase = .idle
-        }
+        quickEnterTask?.cancel()
+        quickEnterTask = nil
+        quickEnterDownAt = nil
+        returnToIdle()
+        if sendEnter { AutoPaster.postEnter() }
     }
 
     private func showError(_ message: String) {
@@ -381,12 +388,7 @@ final class AppState {
         dismissTask = Task {
             try? await Task.sleep(for: .milliseconds(1500))
             guard !Task.isCancelled else { return }
-            if self.phase == .error {
-                await self.hudController?.hide()
-                if self.phase == .error {
-                    self.phase = .idle
-                }
-            }
+            if self.phase == .error { self.returnToIdle() }
         }
     }
 

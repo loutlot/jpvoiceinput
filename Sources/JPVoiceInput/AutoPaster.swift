@@ -9,24 +9,38 @@ enum AutoPaster {
         let dataByType: [NSPasteboard.PasteboardType: Data]
     }
 
-    static func paste(_ text: String) {
-        guard !text.isEmpty else { return }
+    private static var pendingRestore: (changeCount: Int, items: [SavedPasteboardItem])?
 
-        let pasteboard = NSPasteboard.general
-        let savedItems = snapshot(pasteboard)
-
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        let changeCountAfterSet = pasteboard.changeCount
-
-        postCommandV()
-
-        // Restore previous clipboard contents after target app processes Cmd+V
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 380_000_000)
-            guard pasteboard.changeCount == changeCountAfterSet else { return }
-            restore(savedItems, to: pasteboard)
+    static func paste(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        let board = NSPasteboard.general
+        let saved: [SavedPasteboardItem]
+        if let pendingRestore, pendingRestore.changeCount == board.changeCount {
+            saved = pendingRestore.items
+        } else {
+            saved = snapshot(board)
         }
+
+        pendingRestore = nil
+        board.clearContents()
+        guard board.setString(text, forType: .string) else {
+            restore(saved, to: board)
+            return false
+        }
+        let count = board.changeCount
+        guard postKey(9, flags: .maskCommand) else {
+            if board.changeCount == count { restore(saved, to: board) }
+            return false
+        }
+        pendingRestore = (count, saved)
+        Task {
+            try? await Task.sleep(for: .milliseconds(380))
+            guard let pending = pendingRestore, pending.changeCount == count else { return }
+            pendingRestore = nil
+            guard board.changeCount == count else { return }
+            restore(pending.items, to: board)
+        }
+        return true
     }
 
     private static func snapshot(_ pasteboard: NSPasteboard) -> [SavedPasteboardItem] {
@@ -59,28 +73,19 @@ enum AutoPaster {
 
     /// Sends a plain Return/Enter keystroke to the frontmost app.
     static func postEnter() {
-        let returnKeyCode: CGKeyCode = 36 // kVK_Return
-        guard let source = CGEventSource(stateID: .privateState),
-              let keyDown = CGEvent(keyboardEventSource: source, virtualKey: returnKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: returnKeyCode, keyDown: false)
-        else { return }
-
-        keyDown.flags = []
-        keyUp.flags = []
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
+        _ = postKey(36, flags: [])
     }
 
-    private static func postCommandV() {
-        let vKeyCode: CGKeyCode = 9 // 'v' on ANSI/JIS
+    private static func postKey(_ key: CGKeyCode, flags: CGEventFlags) -> Bool {
         guard let source = CGEventSource(stateID: .privateState),
-              let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false)
-        else { return }
+              let keyDown = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
+        else { return false }
 
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
+        keyDown.flags = flags
+        keyUp.flags = flags
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
+        return true
     }
 }

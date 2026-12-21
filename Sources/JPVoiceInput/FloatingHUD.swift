@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+private final class HUDHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 final class FloatingHUDController {
     private let panel: NSPanel
@@ -27,7 +31,7 @@ final class FloatingHUDController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
 
-        let hosting = NSHostingView(
+        let hosting = HUDHostingView(
             rootView: FloatingHUDView(state: state, expandedWidth: expandedPillWidth) { [weak state] in
                 state?.handleQuickEnterTap()
             }
@@ -46,6 +50,7 @@ final class FloatingHUDController {
 
     func showNearCursor(followCursor: Bool) {
         hideToken += 1
+        setClickable(false)
         positionNearCursor()
         panel.alphaValue = 0
         panel.orderFrontRegardless()
@@ -61,8 +66,17 @@ final class FloatingHUDController {
         }
     }
 
+    func resumeFollowingCursor() {
+        hideToken += 1
+        setClickable(false)
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        startFollowingCursor()
+    }
+
     func setClickable(_ clickable: Bool) {
         panel.ignoresMouseEvents = !clickable
+        panel.acceptsMouseMovedEvents = clickable
     }
 
     func stopFollowingCursor() {
@@ -72,30 +86,29 @@ final class FloatingHUDController {
         }
     }
 
-    func hide() async {
-        panel.ignoresMouseEvents = true
+    func hide() {
+        setClickable(false)
         stopFollowingCursor()
         hideToken += 1
         let token = hideToken
-        await withCheckedContinuation { continuation in
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.12
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                panel.animator().alphaValue = 0
-            }, completionHandler: {
-                continuation.resume()
-            })
-        }
-        if token == hideToken {
-            panel.orderOut(nil)
-        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.12
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, token == self.hideToken else { return }
+                self.panel.orderOut(nil)
+            }
+        })
     }
 
     private func startFollowingCursor() {
         stopFollowingCursor()
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
             Task { @MainActor in
-                self?.positionNearCursor()
+                guard let self, self.mouseMonitor != nil else { return }
+                self.positionNearCursor()
             }
         }
     }
@@ -131,6 +144,8 @@ private struct FloatingHUDView: View {
     let expandedWidth: CGFloat
     let onEnterClick: () -> Void
 
+    @State private var isHoveringReturn = false
+
     private let compactWidth: CGFloat = 36
     private let pillHeight: CGFloat = 34
 
@@ -163,13 +178,31 @@ private struct FloatingHUDView: View {
                     .transition(.opacity.animation(.easeOut(duration: 0.08)))
             } else if state.phase == .readyForEnter {
                 Button(action: onEnterClick) {
-                    Image(systemName: "return.left")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.78))
-                        .frame(width: compactWidth, height: pillHeight, alignment: .center)
-                        .contentShape(Capsule())
+                    ZStack {
+                        Capsule()
+                            .fill(Color.white.opacity(isHoveringReturn ? 0.18 : 0))
+                        Image(systemName: "return.left")
+                            .font(.system(size: 11, weight: isHoveringReturn ? .semibold : .medium))
+                            .foregroundStyle(.primary.opacity(isHoveringReturn ? 1.0 : 0.78))
+                            .scaleEffect(isHoveringReturn ? 1.06 : 1.0)
+                    }
+                    .frame(width: compactWidth, height: pillHeight, alignment: .center)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .allowsHitTesting(state.canClickReturn)
+                .disabled(!state.canClickReturn)
+                .onChange(of: state.canClickReturn) { _, enabled in
+                    if !enabled { isHoveringReturn = false }
+                }
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        isHoveringReturn = hovering && state.canClickReturn
+                    }
+                }
+                .onDisappear {
+                    isHoveringReturn = false
+                }
                 .accessibilityLabel("Return")
                 .transition(.opacity.animation(.easeOut(duration: 0.12)))
             } else if state.phase == .error {

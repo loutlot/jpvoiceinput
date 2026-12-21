@@ -1,6 +1,7 @@
 import ApplicationServices
 import CoreGraphics
 import Darwin
+import IOKit.hidsystem
 import Foundation
 
 enum TriggerMode: String, CaseIterable, Sendable {
@@ -8,6 +9,10 @@ enum TriggerMode: String, CaseIterable, Sendable {
     case threeFingerOnly = "3本指クリックのみ"
     case rightOptionOnly = "右Optionのみ"
     case fnKeyOnly = "Fnキーのみ"
+
+    var allowsThreeFinger: Bool {
+        self == .threeFingerAndRightOption || self == .threeFingerOnly
+    }
 }
 
 /// Monitors 3-finger trackpad click-hold (via MultitouchSupport.framework + CGEventTap)
@@ -33,7 +38,6 @@ final class TriggerMonitor: @unchecked Sendable {
     private var fingerCountUpdatedAt: ContinuousClock.Instant?
     private var threeFingerTouchStart: ContinuousClock.Instant?
     private var activeSource: ActiveSource?
-    private var swallowedLeftMouseDown = false
     private var mode: TriggerMode = .threeFingerAndRightOption
 
     private var eventTap: CFMachPort?
@@ -61,14 +65,16 @@ final class TriggerMonitor: @unchecked Sendable {
 
     func setMode(_ newMode: TriggerMode) {
         lock.lock()
+        if mode != newMode { threeFingerTouchStart = nil }
         mode = newMode
         lock.unlock()
     }
 
     @discardableResult
     func start() -> Bool {
-        TriggerMonitor.sharedForCallbacks = self
+        if eventTap != nil { return restartEventTap() }
         if !mtInitialized {
+            TriggerMonitor.sharedForCallbacks = self
             startMultitouchIfAvailable()
         }
         return startEventTap()
@@ -82,14 +88,23 @@ final class TriggerMonitor: @unchecked Sendable {
         return startEventTap()
     }
 
-    func resetActiveState() {
+    private func resetActiveState(notifyCancellation: Bool = false) {
         lock.lock()
+        let wasActive = activeSource != nil
         activeSource = nil
-        swallowedLeftMouseDown = false
         currentFingerCount = 0
         fingerCountUpdatedAt = nil
         threeFingerTouchStart = nil
         lock.unlock()
+        if notifyCancellation && wasActive { onTriggerCancel?() }
+    }
+
+    // maskAlternate alone stays set while the left Option key is held.
+    private static func rightOptionHeld(_ flags: CGEventFlags) -> Bool {
+        let right = UInt64(NX_DEVICERALTKEYMASK)
+        let left = UInt64(NX_DEVICELALTKEYMASK)
+        return flags.contains(.maskAlternate) &&
+            (flags.rawValue & (left | right) == 0 || flags.rawValue & right != 0)
     }
 
     /// Verifies physical modifier state so a dropped flagsChanged (e.g. during Secure Input)
@@ -104,7 +119,7 @@ final class TriggerMonitor: @unchecked Sendable {
         let stillHeld: Bool
         switch active {
         case .rightOption:
-            stillHeld = flags.contains(.maskAlternate)
+            stillHeld = Self.rightOptionHeld(flags)
         case .fnKey:
             stillHeld = flags.contains(.maskSecondaryFn)
         default:
@@ -203,14 +218,7 @@ final class TriggerMonitor: @unchecked Sendable {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
-            lock.lock()
-            let wasActive = (activeSource != nil)
-            activeSource = nil
-            swallowedLeftMouseDown = false
-            lock.unlock()
-            if wasActive {
-                onTriggerCancel?()
-            }
+            resetActiveState(notifyCancellation: true)
             return Unmanaged.passUnretained(event)
         }
 
@@ -228,16 +236,13 @@ final class TriggerMonitor: @unchecked Sendable {
             if currentActive == .threeFingerClick {
                 lock.lock()
                 activeSource = nil
-                swallowedLeftMouseDown = false
                 lock.unlock()
                 onTriggerCancel?()
             }
 
-            let allow3Finger = (currentMode == .threeFingerAndRightOption || currentMode == .threeFingerOnly)
-            if allow3Finger && fingers == 3 && (currentActive == nil || currentActive == .threeFingerClick) {
+            if currentMode.allowsThreeFinger && fingers == 3 && (currentActive == nil || currentActive == .threeFingerClick) {
                 lock.lock()
                 activeSource = .threeFingerClick
-                swallowedLeftMouseDown = true
                 threeFingerTouchStart = nil
                 lock.unlock()
                 onTriggerDown?()
@@ -247,12 +252,10 @@ final class TriggerMonitor: @unchecked Sendable {
         case .leftMouseUp:
             if currentActive == .threeFingerClick {
                 lock.lock()
-                let shouldSwallow = swallowedLeftMouseDown
                 activeSource = nil
-                swallowedLeftMouseDown = false
                 lock.unlock()
                 onTriggerUp?()
-                return shouldSwallow ? nil : Unmanaged.passUnretained(event)
+                return nil
             }
 
         case .flagsChanged:
@@ -260,14 +263,8 @@ final class TriggerMonitor: @unchecked Sendable {
             let flags = event.flags
 
             // Always honor release of activeSource regardless of keyCode or current mode
-            if currentActive == .rightOption && !flags.contains(.maskAlternate) {
-                lock.lock()
-                activeSource = nil
-                lock.unlock()
-                onTriggerUp?()
-                return Unmanaged.passUnretained(event)
-            }
-            if currentActive == .fnKey && !flags.contains(.maskSecondaryFn) {
+            if (currentActive == .rightOption && !Self.rightOptionHeld(flags)) ||
+                (currentActive == .fnKey && !flags.contains(.maskSecondaryFn)) {
                 lock.lock()
                 activeSource = nil
                 lock.unlock()
@@ -277,7 +274,7 @@ final class TriggerMonitor: @unchecked Sendable {
 
             // Right Option (keyCode 61)
             let allowRightOption = (currentMode == .threeFingerAndRightOption || currentMode == .rightOptionOnly)
-            if allowRightOption && keyCode == 61 && flags.contains(.maskAlternate) && currentActive == nil {
+            if allowRightOption && keyCode == 61 && Self.rightOptionHeld(flags) && currentActive == nil {
                 lock.lock()
                 activeSource = .rightOption
                 lock.unlock()
@@ -305,8 +302,7 @@ final class TriggerMonitor: @unchecked Sendable {
         let prev = currentFingerCount
         currentFingerCount = count
         fingerCountUpdatedAt = .now
-        let allow3Finger = (mode == .threeFingerAndRightOption || mode == .threeFingerOnly)
-        if allow3Finger && activeSource == nil {
+        if mode.allowsThreeFinger && activeSource == nil {
             if count == 3 && prev < 3 {
                 threeFingerTouchStart = .now
             } else if count > 3 {
