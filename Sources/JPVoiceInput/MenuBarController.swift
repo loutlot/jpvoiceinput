@@ -73,19 +73,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         fillerRoot.submenu = fillerMenu
         menu.addItem(fillerRoot)
 
-        // Quick-Enter grace window submenu (Off / 1.0s / 1.5s / 2.0s)
-        let quickEnterMenu = NSMenu()
-        for grace in QuickEnterGrace.allCases {
-            let item = NSMenuItem(title: grace.displayName, action: #selector(selectQuickEnterGrace(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = grace.rawValue
-            item.state = (state.quickEnterGrace == grace) ? .on : .off
-            quickEnterMenu.addItem(item)
-        }
-        let quickEnterRoot = NSMenuItem(title: "入力後のタップで Enter", action: nil, keyEquivalent: "")
-        quickEnterRoot.submenu = quickEnterMenu
-        menu.addItem(quickEnterRoot)
-
         menu.addItem(.separator())
 
         let quit = NSMenuItem(title: "終了", action: #selector(quitApp), keyEquivalent: "q")
@@ -138,11 +125,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
               let level = FillerRemovalLevel(rawValue: raw)
         else { return }
         state.setFillerLevel(level)
-    }
-
-    @objc private func selectQuickEnterGrace(_ sender: NSMenuItem) {
-        guard let grace = QuickEnterGrace(rawValue: sender.tag) else { return }
-        state.setQuickEnterGrace(grace)
     }
 
     @objc private func requestAccessibility() {

@@ -49,7 +49,7 @@ final class AppState {
     var fillerLevel: FillerRemovalLevel = .strong
     var lastError: String?
     /// Grace window after paste where tapping the trigger or clicking the pill sends Return/Enter.
-    var quickEnterGrace: QuickEnterGrace = .oneSecond
+    var quickEnterGrace: QuickEnterGrace = .fiveSeconds
 
     @ObservationIgnored let modelManager = ModelManager()
     @ObservationIgnored let engine = TranscribeEngine()
@@ -69,6 +69,11 @@ final class AppState {
     }
 
     @ObservationIgnored private var hudSessionToken: Int = 0
+    @ObservationIgnored private var preTranscribeTask: Task<Void, Never>?
+    @ObservationIgnored private var isPreTranscribingChunk = false
+    @ObservationIgnored private var preTranscribedParts: [String] = []
+    @ObservationIgnored private var committedSampleOffset: Int = 0
+    @ObservationIgnored private var preTranscribeFailed = false
     @ObservationIgnored private var timerTask: Task<Void, Never>?
     @ObservationIgnored private var dismissTask: Task<Void, Never>?
     @ObservationIgnored private var watchdogTask: Task<Void, Never>?
@@ -196,6 +201,9 @@ final class AppState {
     func handleTriggerCancel() {
         switch phase {
         case .preparing, .recording:
+            hudSessionToken += 1
+            preTranscribeTask?.cancel()
+            preTranscribeTask = nil
             stopElapsedTimer()
             _ = recorder.stop()
             returnToIdle()
@@ -297,8 +305,130 @@ final class AppState {
         recordingStartedAt = .now
         elapsedSeconds = 0
         levelHistory = Array(repeating: 0, count: 16)
+        preTranscribedParts = []
+        committedSampleOffset = 0
+        preTranscribeFailed = false
         startElapsedTimer()
         phase = .recording
+        startPreTranscribeLoop(token: token, fillerLevel: fillerLevel)
+    }
+
+    private static let preTranscribeMinSamples = 16_000 * 15   // 15s
+    private static let preTranscribeMaxSamples = 16_000 * 24   // 24s (under 25s ASR cap)
+    private static let silenceWindowSamples = 1_600            // 100ms at 16kHz
+    private static let requiredSilenceWindows = 7              // 700ms continuous pause
+    private static let silenceRmsThreshold: Float = 0.012
+
+    /// For long recordings (>= 15s), finalizes chunks at natural pauses (>= 700ms silence)
+    /// and transcribes them sequentially in the background so release-to-paste stays fast.
+    private func startPreTranscribeLoop(token: Int, fillerLevel: FillerRemovalLevel) {
+        preTranscribeTask?.cancel()
+        preTranscribeTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self,
+                      self.hudSessionToken == token,
+                      self.phase == .recording
+                else { break }
+
+                let total = self.recorder.sampleCount
+                let uncommitted = total - self.committedSampleOffset
+                guard uncommitted >= Self.preTranscribeMinSamples else { continue }
+
+                // Scan from 12s after committedSampleOffset up to current end for a >=700ms pause
+                let scanStart = self.committedSampleOffset + 16_000 * 12
+                let tailSlice = self.recorder.copySamples(from: scanStart, to: total)
+                let cutOffset: Int?
+                if let relCut = Self.findNaturalPauseOffset(in: tailSlice) {
+                    cutOffset = scanStart + relCut
+                } else if uncommitted >= Self.preTranscribeMaxSamples {
+                    // Approaching 25s limit with no long pause: cut at the quietest point in the last 4s
+                    let fallbackStart = max(scanStart, total - 16_000 * 4)
+                    let fallbackSlice = self.recorder.copySamples(from: fallbackStart, to: total)
+                    cutOffset = fallbackStart + Self.findQuietestOffset(in: fallbackSlice)
+                } else {
+                    cutOffset = nil
+                }
+
+                guard let cut = cutOffset, cut > self.committedSampleOffset else { continue }
+                let chunk = self.recorder.copySamples(from: self.committedSampleOffset, to: cut)
+                let prevOffset = self.committedSampleOffset
+                self.committedSampleOffset = cut
+
+                self.isPreTranscribingChunk = true
+                defer { self.isPreTranscribingChunk = false }
+                do {
+                    let raw = try await self.engine.transcribeRaw(
+                        samples: chunk,
+                        language: "ja",
+                        fillerLevel: fillerLevel
+                    )
+                    guard self.hudSessionToken == token else { break }
+                    if !raw.isEmpty {
+                        self.preTranscribedParts.append(raw)
+                    }
+                } catch {
+                    // Roll back and let final release path fall back to full transcription
+                    if self.hudSessionToken == token {
+                        self.committedSampleOffset = prevOffset
+                        self.preTranscribeFailed = true
+                    }
+                    break
+                }
+                self.isPreTranscribingChunk = false
+            }
+        }
+    }
+
+    /// Returns the midpoint sample offset of the latest >=700ms low-RMS silence in `samples`, if any.
+    private static func findNaturalPauseOffset(in samples: [Float]) -> Int? {
+        let win = silenceWindowSamples
+        let windowCount = samples.count / win
+        guard windowCount >= requiredSilenceWindows else { return nil }
+
+        var runStart: Int?
+        var bestMid: Int?
+        for w in 0..<windowCount {
+            let base = w * win
+            var energy: Float = 0
+            for i in base..<(base + win) {
+                let s = samples[i]
+                energy += s * s
+            }
+            let rms = sqrt(energy / Float(win))
+            if rms < silenceRmsThreshold {
+                if runStart == nil { runStart = w }
+                if let start = runStart, (w - start + 1) >= requiredSilenceWindows {
+                    let midWindow = (start + w) / 2
+                    bestMid = midWindow * win + win / 2
+                }
+            } else {
+                runStart = nil
+            }
+        }
+        return bestMid
+    }
+
+    private static func findQuietestOffset(in samples: [Float]) -> Int {
+        let win = silenceWindowSamples
+        let windowCount = samples.count / win
+        guard windowCount > 0 else { return samples.count }
+
+        var minEnergy: Float = .greatestFiniteMagnitude
+        var bestOffset = samples.count
+        for w in 0..<windowCount {
+            let base = w * win
+            var energy: Float = 0
+            for i in base..<(base + win) {
+                let s = samples[i]
+                energy += s * s
+            }
+            if energy < minEnergy {
+                minEnergy = energy
+                bestOffset = base + win / 2
+            }
+        }
+        return bestOffset
     }
 
     func handleTriggerUp() {
@@ -309,6 +439,12 @@ final class AppState {
         }
         guard phase == .preparing || phase == .recording else { return }
         stopElapsedTimer()
+        let token = hudSessionToken
+        let activePreTask = preTranscribeTask
+        preTranscribeTask = nil
+        if !isPreTranscribingChunk {
+            activePreTask?.cancel()
+        }
         let samples = recorder.stop()
 
         // Anchor HUD at release position and start clean 200ms collapse
@@ -332,15 +468,38 @@ final class AppState {
                     await self.endEngineUse()
                 }
             }
+            // Wait for any in-flight background chunk to finish so committedSampleOffset & parts are consistent
+            await activePreTask?.value
+            guard self.hudSessionToken == token else { return }
+
             do {
-                let text = try await engine.transcribe(
-                    samples: samples,
-                    language: "ja",
-                    fillerLevel: selectedFillerLevel
-                )
+                let text: String
+                if !self.preTranscribeFailed && self.committedSampleOffset > 0 && self.committedSampleOffset <= samples.count {
+                    var allParts = self.preTranscribedParts
+                    let tail = Array(samples[self.committedSampleOffset..<samples.count])
+                    if tail.count >= 2_400 {
+                        let tailRaw = try await self.engine.transcribeRaw(
+                            samples: tail,
+                            language: "ja",
+                            fillerLevel: selectedFillerLevel
+                        )
+                        if !tailRaw.isEmpty {
+                            allParts.append(tailRaw)
+                        }
+                    }
+                    text = TranscribeEngine.finalizeTranscript(parts: allParts, fillerLevel: selectedFillerLevel)
+                } else {
+                    text = try await self.engine.transcribe(
+                        samples: samples,
+                        language: "ja",
+                        fillerLevel: selectedFillerLevel
+                    )
+                }
+                guard self.hudSessionToken == token else { return }
                 let pasted = AutoPaster.paste(text)
                 await finishHUD(offerQuickEnter: pasted)
             } catch {
+                guard self.hudSessionToken == token else { return }
                 showError(error.localizedDescription)
             }
         }

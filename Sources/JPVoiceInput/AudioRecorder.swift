@@ -21,6 +21,24 @@ final class AudioRecorder: @unchecked Sendable {
 
     var onLevelUpdate: (@Sendable (Float) -> Void)?
 
+    var sampleCount: Int {
+        lock.lock()
+        let count = samples.count
+        lock.unlock()
+        return count
+    }
+
+    /// Copies a subrange of the recorded 16kHz mono PCM into a new array without sharing
+    /// the underlying buffer (avoids Copy-on-Write stalls on the audio tap thread).
+    func copySamples(from start: Int, to end: Int? = nil) -> [Float] {
+        lock.lock()
+        let clampedStart = max(0, min(start, samples.count))
+        let clampedEnd = max(clampedStart, min(end ?? samples.count, samples.count))
+        let slice = Array(samples[clampedStart..<clampedEnd])
+        lock.unlock()
+        return slice
+    }
+
     func start() throws {
         lock.lock()
         if isRecording {

@@ -205,6 +205,17 @@ actor TranscribeEngine {
         language: String? = "ja",
         fillerLevel: FillerRemovalLevel = .strong
     ) async throws -> String {
+        let raw = try await transcribeRaw(samples: samples, language: language, fillerLevel: fillerLevel)
+        return Self.finalizeTranscript(parts: [raw], fillerLevel: fillerLevel)
+    }
+
+    /// Transcribes 16kHz mono Float32 PCM samples and returns the raw (un-cleaned) text.
+    /// Used both for full-recording transcription and for background pre-transcription of finalized chunks.
+    func transcribeRaw(
+        samples: [Float],
+        language: String? = "ja",
+        fillerLevel: FillerRemovalLevel = .strong
+    ) async throws -> String {
         guard !samples.isEmpty else { return "" }
         beginUse()
         defer { endUse() }
@@ -255,6 +266,11 @@ actor TranscribeEngine {
             throw lastError
         }
 
+        return Self.joinTranscriptParts(parts).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Joins raw chunk transcripts in order and runs Japanese post-processing once across the full text.
+    static func finalizeTranscript(parts: [String], fillerLevel: FillerRemovalLevel) -> String {
         let raw = joinTranscriptParts(parts).trimmingCharacters(in: .whitespacesAndNewlines)
         return JapaneseFillerFilter.clean(raw, level: fillerLevel)
     }
@@ -262,7 +278,7 @@ actor TranscribeEngine {
     private static let maxRetryDepth = 4
     private static let minSplitSamples = 16_000 // 1 second at 16kHz
 
-    private func joinTranscriptParts(_ parts: [String]) -> String {
+    private static func joinTranscriptParts(_ parts: [String]) -> String {
         var result = ""
         for part in parts where !part.isEmpty {
             if let last = result.last, let first = part.first,
@@ -322,6 +338,7 @@ actor TranscribeEngine {
         // INPUT_TOO_LONG (17), OUTPUT_TRUNCATED (18), OUTPUT_REPETITION (19): split in half and retry
         let isSplittableError = (status == 17 || status == 18 || status == 19)
         if isSplittableError {
+            try Task.checkCancellation()
             guard chunk.count > Self.minSplitSamples, depth < Self.maxRetryDepth else {
                 // Skip unrecoverable tiny/noisy piece instead of discarding the entire transcript
                 return ""
@@ -347,7 +364,7 @@ actor TranscribeEngine {
                 language: language,
                 fillerLevel: fillerLevel
             )
-            return joinTranscriptParts([left, right])
+            return Self.joinTranscriptParts([left, right])
         }
 
         throw TranscribeEngineError.transcriptionFailed(status)

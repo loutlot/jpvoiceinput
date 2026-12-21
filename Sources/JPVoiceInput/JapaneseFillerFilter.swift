@@ -43,6 +43,11 @@ enum JapaneseFillerFilter {
     private static let strongColloquialFillers = "(?:あの|その|まあ|なんか|なんだ)"
     private static let allStrongFillers = "(?:\(standardFillers)|\(strongColloquialFillers))"
 
+    // Matches dotted/spaced uppercase acronyms like "G. P. T.", "G.P.T.", "A. P. T."
+    private static let dottedAcronymRegex = try! NSRegularExpression(
+        pattern: "(?<![A-Za-z])([A-Z]\\.[ \\t]*[A-Z](?:\\.[ \\t]*[A-Z])*\\.?)(?![A-Za-z])"
+    )
+
     // Always-on cleanup (runs even at Level 0): removes stray ASCII spaces around Japanese characters
     private static let alwaysCleanupRules: [CompiledRule] = [
         CompiledRule("(?<=[\\p{Hiragana}\\p{Katakana}\\p{Han}、。])[ \\t]+(?=[\\p{Hiragana}\\p{Katakana}\\p{Han}、。])", ""),
@@ -105,6 +110,9 @@ enum JapaneseFillerFilter {
             text = rule.regex.stringByReplacingMatches(in: text, range: range, withTemplate: rule.replacement)
         }
 
+        // Collapse dotted/spaced acronyms like "G. P. T." -> "GPT", "A. P. T." -> "APT"
+        text = collapseDottedAcronyms(text)
+
         // Always strip stray spaces between Japanese characters (even at Level 0)
         for rule in alwaysCleanupRules {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -116,5 +124,19 @@ enum JapaneseFillerFilter {
         }
 
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func collapseDottedAcronyms(_ input: String) -> String {
+        let ns = input as NSString
+        let matches = dottedAcronymRegex.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+
+        let result = NSMutableString(string: input)
+        for match in matches.reversed() {
+            let matched = ns.substring(with: match.range)
+            let collapsed = matched.filter { $0.isLetter }
+            result.replaceCharacters(in: match.range, with: collapsed)
+        }
+        return result as String
     }
 }
