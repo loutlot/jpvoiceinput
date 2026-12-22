@@ -175,6 +175,7 @@ final class AppState {
             Task { @MainActor in
                 guard let self else { return }
                 self.handleTriggerCancel()
+                self.triggerMonitor.scheduleMultitouchReconnect()
                 if AXIsProcessTrusted() {
                     _ = self.triggerMonitor.restartEventTap()
                 }
@@ -188,10 +189,11 @@ final class AppState {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, let self else { break }
+                self.triggerMonitor.checkMultitouchDevices()
                 if AXIsProcessTrusted() && !self.triggerMonitor.isEventTapActive {
                     self.restartTriggerMonitor()
                 } else {
-                    self.triggerMonitor.reconcilePhysicalModifiers()
+                    self.triggerMonitor.reconcilePhysicalTriggers()
                 }
             }
         }

@@ -1,6 +1,7 @@
 import ApplicationServices
 import CoreGraphics
 import Darwin
+import IOKit
 import IOKit.hidsystem
 import Foundation
 
@@ -31,18 +32,29 @@ final class TriggerMonitor: @unchecked Sendable {
     private typealias FnMTDeviceStart = @convention(c) (MTDeviceRef, Int32) -> Void
     private typealias FnMTDeviceStop = @convention(c) (MTDeviceRef) -> Void
 
-    fileprivate nonisolated(unsafe) static var sharedForCallbacks: TriggerMonitor?
+    // The C callback has no context parameter. Never hold this lock across MT calls.
+    private static let callbackLock = NSLock()
+    private nonisolated(unsafe) static weak var sharedForCallbacks: TriggerMonitor?
+
+    private struct Contacts {
+        var count: Int32 = 0
+        var updatedAt = ContinuousClock.now
+        var tapStart: ContinuousClock.Instant?
+    }
 
     private let lock = NSLock()
-    private var currentFingerCount: Int32 = 0
-    private var fingerCountUpdatedAt: ContinuousClock.Instant?
-    private var threeFingerTouchStart: ContinuousClock.Instant?
+    private var contacts: [UInt: Contacts] = [:]
     private var activeSource: ActiveSource?
     private var mode: TriggerMode = .threeFingerAndRightOption
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var mtInitialized = false
+    // Lifecycle operations run on the main thread. Keep the framework loaded for process lifetime.
+    private var reconnectTask: Task<Void, Never>?
+    private var enumerationRetries = 0
+    private var registryIDs: Set<UInt64>?
+    private var mtDeviceList: CFArray?
+    private var fnUnregister: FnMTRegisterContactFrameCallback?
     private var mtHandle: UnsafeMutableRawPointer?
     private var mtDevices: [MTDeviceRef] = []
     private var fnMTDeviceStop: FnMTDeviceStop?
@@ -65,7 +77,7 @@ final class TriggerMonitor: @unchecked Sendable {
 
     func setMode(_ newMode: TriggerMode) {
         lock.lock()
-        if mode != newMode { threeFingerTouchStart = nil }
+        if mode != newMode { contacts.removeAll() }
         mode = newMode
         lock.unlock()
     }
@@ -73,10 +85,8 @@ final class TriggerMonitor: @unchecked Sendable {
     @discardableResult
     func start() -> Bool {
         if eventTap != nil { return restartEventTap() }
-        if !mtInitialized {
-            TriggerMonitor.sharedForCallbacks = self
-            startMultitouchIfAvailable()
-        }
+        registryIDs = Self.multitouchRegistryIDs()
+        startMultitouchIfAvailable()
         return startEventTap()
     }
 
@@ -92,9 +102,7 @@ final class TriggerMonitor: @unchecked Sendable {
         lock.lock()
         let wasActive = activeSource != nil
         activeSource = nil
-        currentFingerCount = 0
-        fingerCountUpdatedAt = nil
-        threeFingerTouchStart = nil
+        contacts.removeAll()
         lock.unlock()
         if notifyCancellation && wasActive { onTriggerCancel?() }
     }
@@ -107,14 +115,13 @@ final class TriggerMonitor: @unchecked Sendable {
             (flags.rawValue & (left | right) == 0 || flags.rawValue & right != 0)
     }
 
-    /// Verifies physical modifier state so a dropped flagsChanged (e.g. during Secure Input)
-    /// cannot leave activeSource stuck forever.
-    func reconcilePhysicalModifiers() {
+    /// Recover from a missing flagsChanged or leftMouseUp without submitting a recording.
+    func reconcilePhysicalTriggers() {
         lock.lock()
         let active = activeSource
         lock.unlock()
 
-        guard active == .rightOption || active == .fnKey else { return }
+        guard let active else { return }
         let flags = CGEventSource.flagsState(.combinedSessionState)
         let stillHeld: Bool
         switch active {
@@ -122,8 +129,8 @@ final class TriggerMonitor: @unchecked Sendable {
             stillHeld = Self.rightOptionHeld(flags)
         case .fnKey:
             stillHeld = flags.contains(.maskSecondaryFn)
-        default:
-            stillHeld = true
+        case .threeFingerClick:
+            stillHeld = CGEventSource.buttonState(.hidSystemState, button: .left)
         }
         if !stillHeld {
             lock.lock()
@@ -151,17 +158,75 @@ final class TriggerMonitor: @unchecked Sendable {
 
     func stop() {
         stopEventTapOnly()
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        stopMultitouch()
         resetActiveState()
     }
 
+    // Compare IORegistry identities, since a replacement can leave the device count unchanged.
+    private static func multitouchRegistryIDs() -> Set<UInt64>? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault,
+                IOServiceMatching("AppleMultitouchDevice"), &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var ids = Set<UInt64>()
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
+            defer { IOObjectRelease(service) }
+            var id: UInt64 = 0
+            guard IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS else { return nil }
+            ids.insert(id)
+        }
+        return IOIteratorIsValid(iterator) != 0 ? ids : nil
+    }
+
+    func checkMultitouchDevices() {
+        guard reconnectTask == nil, let ids = Self.multitouchRegistryIDs() else { return }
+        if ids != registryIDs {
+            scheduleMultitouchReconnect()
+        } else if ids.count > mtDevices.count && enumerationRetries < 3 {
+            // Bluetooth can publish its service before MTDeviceCreateList sees it.
+            // Some services may never be eligible, so avoid cycling working devices forever.
+            scheduleMultitouchReconnect(retry: enumerationRetries + 1)
+        }
+    }
+
+    func scheduleMultitouchReconnect(retry: Int = 0) {
+        enumerationRetries = retry
+        reconnectTask?.cancel()
+        stopMultitouch()
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled, let self else { return }
+            self.reconnectTask = nil
+            self.registryIDs = Self.multitouchRegistryIDs()
+            self.startMultitouchIfAvailable()
+        }
+    }
+
+    private func stopMultitouch() {
+        Self.callbackLock.withLock { Self.sharedForCallbacks = nil }
+        lock.withLock { contacts.removeAll() }
+        // The raw references are borrowed from the Create-owned list.
+        for device in mtDevices {
+            fnMTDeviceStop?(device)
+            fnUnregister?(device, mtContactCallback)
+        }
+        mtDevices.removeAll()
+        mtDeviceList = nil
+    }
+
     private func startMultitouchIfAvailable() {
-        mtInitialized = true
+        guard mtDeviceList == nil else { return }
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
-        guard let handle = dlopen(path, RTLD_NOW) else { return }
+        guard let handle = mtHandle ?? dlopen(path, RTLD_NOW) else { return }
         mtHandle = handle
 
         guard let sCreateList = dlsym(handle, "MTDeviceCreateList"),
               let sRegister = dlsym(handle, "MTRegisterContactFrameCallback"),
+              let sUnregister = dlsym(handle, "MTUnregisterContactFrameCallback"),
               let sStart = dlsym(handle, "MTDeviceStart"),
               let sStop = dlsym(handle, "MTDeviceStop")
         else { return }
@@ -169,13 +234,17 @@ final class TriggerMonitor: @unchecked Sendable {
         let fnCreateList = unsafeBitCast(sCreateList, to: FnMTDeviceCreateList.self)
         let fnRegister = unsafeBitCast(sRegister, to: FnMTRegisterContactFrameCallback.self)
         let fnStart = unsafeBitCast(sStart, to: FnMTDeviceStart.self)
+        fnUnregister = unsafeBitCast(sUnregister, to: FnMTRegisterContactFrameCallback.self)
         fnMTDeviceStop = unsafeBitCast(sStop, to: FnMTDeviceStop.self)
 
         guard let cfArray = fnCreateList()?.takeRetainedValue() else { return }
+        mtDeviceList = cfArray
+        Self.callbackLock.withLock { Self.sharedForCallbacks = self }
         let count = CFArrayGetCount(cfArray)
         for i in 0..<count {
             guard let rawPtr = CFArrayGetValueAtIndex(cfArray, i) else { continue }
             let dev = UnsafeMutableRawPointer(mutating: rawPtr)
+            guard !mtDevices.contains(dev) else { continue }
             mtDevices.append(dev)
             fnRegister(dev, mtContactCallback)
             fnStart(dev, 0)
@@ -224,8 +293,10 @@ final class TriggerMonitor: @unchecked Sendable {
 
         lock.lock()
         let currentMode = mode
-        let fingersFresh = fingerCountUpdatedAt.map { ContinuousClock.now - $0 < .seconds(2) } ?? false
-        let fingers = fingersFresh ? currentFingerCount : 0
+        // Stationary fingers may produce no frames. Bound stale state if a lift frame is lost.
+        let hasThreeFingers = contacts.values.contains {
+            $0.count == 3 && ContinuousClock.now - $0.updatedAt < .seconds(30)
+        }
         let currentActive = activeSource
         lock.unlock()
 
@@ -240,10 +311,10 @@ final class TriggerMonitor: @unchecked Sendable {
                 onTriggerCancel?()
             }
 
-            if currentMode.allowsThreeFinger && fingers == 3 && (currentActive == nil || currentActive == .threeFingerClick) {
+            if currentMode.allowsThreeFinger && hasThreeFingers && (currentActive == nil || currentActive == .threeFingerClick) {
                 lock.lock()
                 activeSource = .threeFingerClick
-                threeFingerTouchStart = nil
+                contacts.removeAll()
                 lock.unlock()
                 onTriggerDown?()
                 return nil // Swallow 3-finger click so it doesn't click under cursor
@@ -296,31 +367,33 @@ final class TriggerMonitor: @unchecked Sendable {
         return Unmanaged.passUnretained(event)
     }
 
-    fileprivate func updateFingerCount(_ count: Int32) {
-        var shouldFireTap = false
-        lock.lock()
-        let prev = currentFingerCount
-        currentFingerCount = count
-        fingerCountUpdatedAt = .now
-        if mode.allowsThreeFinger && activeSource == nil {
-            if count == 3 && prev < 3 {
-                threeFingerTouchStart = .now
-            } else if count > 3 {
-                threeFingerTouchStart = nil
-            } else if count == 0, let start = threeFingerTouchStart {
-                threeFingerTouchStart = nil
-                if ContinuousClock.now - start < .milliseconds(350) {
-                    shouldFireTap = true
-                }
-            }
-        } else {
-            threeFingerTouchStart = nil
+    fileprivate static func receiveContacts(device: UInt, count: Int32) {
+        callbackLock.withLock {
+            sharedForCallbacks?.updateFingerCount(device: device, count: count)
         }
-        lock.unlock()
+    }
 
-        if shouldFireTap {
-            onThreeFingerTap?()
+    private func updateFingerCount(device: UInt, count: Int32) {
+        // A frame from an idle second trackpad must not clear the first one's touch.
+        let shouldFireTap = lock.withLock {
+            var state = contacts[device] ?? Contacts()
+            let now = ContinuousClock.now
+            if count == 0 {
+                contacts.removeValue(forKey: device)
+                guard mode.allowsThreeFinger, activeSource == nil, let start = state.tapStart else { return false }
+                return now - start < .milliseconds(350)
+            }
+            if !mode.allowsThreeFinger || activeSource != nil || count > 3 {
+                state.tapStart = nil
+            } else if count == 3 && state.count < 3 {
+                state.tapStart = now
+            }
+            state.count = count
+            state.updatedAt = now
+            contacts[device] = state
+            return false
         }
+        if shouldFireTap { onThreeFingerTap?() }
     }
 }
 
@@ -330,7 +403,7 @@ private let mtContactCallback: @convention(c) (
     Int32,
     Double,
     Int32
-) -> Int32 = { _, _, nFingers, _, _ in
-    TriggerMonitor.sharedForCallbacks?.updateFingerCount(nFingers)
+) -> Int32 = { device, _, nFingers, _, _ in
+    TriggerMonitor.receiveContacts(device: UInt(bitPattern: device), count: nFingers)
     return 0
 }

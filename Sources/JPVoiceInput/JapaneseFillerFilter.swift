@@ -67,15 +67,15 @@ enum JapaneseFillerFilter {
 
     private static let lightRules: [CompiledRule] = [
         CompiledRule("(?:^|(?<=[、。\\s]))\(hesitationFillers)(?:[、。]+|\\s+)", ""),
-        // Catch `それではえ、` / `とかえ ` where `え` attaches right after a particle/conjunction
-        CompiledRule("(?<=[はがをにでとから])え[、。\\s]+", ""),
+        // Catch `それではえ、` / `必要なえ、` / `にてえ、` where `え` attaches right after a particle/ending
+        CompiledRule("(?<=[はがをにでとからもてのな])え[、。\\s]+", ""),
         CompiledRule("(?:^|(?<=[、。\\s]))\(hesitationEndFillers)$", "")
     ] + punctuationCleanupRules
 
     private static let standardRules: [CompiledRule] = [
         CompiledRule("(?<=[をがのにへで])、\(standardFillers)[、。]+\\s*", ""),
         CompiledRule("(?<=[をがのにへで])、\(standardFillers)\\s+", ""),
-        CompiledRule("(?<=[はがをにでとから])え[、。\\s]+", ""),
+        CompiledRule("(?<=[はがをにでとからもてのな])え[、。\\s]+", ""),
         CompiledRule("(?:^|(?<=[、。\\s]))\(standardFillers)(?:[、。]+|\\s+)", ""),
         CompiledRule("(?:^|(?<=[、。\\s]))\(standardEndFillers)$", "")
     ] + punctuationCleanupRules
@@ -83,7 +83,7 @@ enum JapaneseFillerFilter {
     private static let strongRules: [CompiledRule] = [
         CompiledRule("(?<=[をがのにへで])、\(allStrongFillers)[、。]+\\s*", ""),
         CompiledRule("(?<=[をがのにへで])、\(standardFillers)\\s+", ""),
-        CompiledRule("(?<=[はがをにでとから])え[、。\\s]+", ""),
+        CompiledRule("(?<=[はがをにでとからもてのな])え[、。\\s]+", ""),
         CompiledRule("(?:^|(?<=[、。\\s]))\(standardFillers)(?:[、。]+|\\s+)", ""),
         CompiledRule("(?:^|(?<=[、。\\s]))\(strongColloquialFillers)[、。]+\\s*", ""),
         CompiledRule("(?:^|(?<=[、。\\s]))\(standardEndFillers)$", "")
